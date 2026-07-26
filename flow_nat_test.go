@@ -1,6 +1,8 @@
 package tun
 
 import (
+	"bytes"
+	"context"
 	"net/netip"
 	"strconv"
 	"sync"
@@ -8,8 +10,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sagernet/sing-tun/gtcpip/checksum"
 	"github.com/sagernet/sing-tun/gtcpip/header"
+	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/logger"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 
 	"github.com/stretchr/testify/require"
 )
@@ -204,11 +210,14 @@ func TestForwardNATConcurrentExhaustionAcrossStages(t *testing.T) {
 
 type reservationTestPort struct {
 	selectorTestPort
+	access   sync.Mutex
 	reserved map[netip.AddrPort]bool
 	releases int
 }
 
 func (p *reservationTestPort) ReserveSelector(_ uint8, address netip.AddrPort) bool {
+	p.access.Lock()
+	defer p.access.Unlock()
 	if p.reserved[address] {
 		return false
 	}
@@ -217,8 +226,14 @@ func (p *reservationTestPort) ReserveSelector(_ uint8, address netip.AddrPort) b
 }
 
 func (p *reservationTestPort) ReleaseSelector(_ uint8, address netip.AddrPort) {
+	p.access.Lock()
+	defer p.access.Unlock()
 	delete(p.reserved, address)
 	p.releases++
+}
+
+func (p *reservationTestPort) WritePackets([][]byte) error {
+	return nil
 }
 
 func TestForwardNATReclaimSharedSelector(t *testing.T) {
@@ -497,4 +512,211 @@ func TestForwardNATFragmentedExhaustion(t *testing.T) {
 		require.Zero(t, entryCount)
 		require.NotNil(t, entry)
 	})
+}
+
+type inspectorCrossTestHandler struct {
+	Handler
+	port             Port
+	acceptSrc        netip.AddrPort
+	inspectorCreates atomic.Int32
+	seenPayloads     chan string
+	delivered        chan string
+	sessionClosed    chan struct{}
+	rejectPayload    []byte
+}
+
+type recordingTestInspector struct {
+	seenPayloads  chan string
+	rejectPayload []byte
+}
+
+func (i *recordingTestInspector) InspectForward(data []byte) InspectAction {
+	i.seenPayloads <- string(data)
+	if bytes.Equal(data, i.rejectPayload) {
+		return InspectReject
+	}
+	return InspectContinue
+}
+
+func (*recordingTestInspector) InspectReverse([]byte) InspectAction {
+	return InspectContinue
+}
+
+func (h *inspectorCrossTestHandler) JudgeFlow(_ uint8, source netip.AddrPort, _ netip.AddrPort, _ []byte) FlowVerdict {
+	if source == h.acceptSrc {
+		return FlowVerdict{
+			Action: ActionAccept,
+			NewInspector: func() Inspector {
+				h.inspectorCreates.Add(1)
+				return &recordingTestInspector{
+					seenPayloads:  h.seenPayloads,
+					rejectPayload: h.rejectPayload,
+				}
+			},
+		}
+	}
+	return FlowVerdict{Action: ActionFlow, Port: h.port}
+}
+
+func (h *inspectorCrossTestHandler) NewPacketConnectionEx(_ context.Context, conn N.PacketConn, _, _ M.Socksaddr, onClose N.CloseHandlerFunc) {
+	go func() {
+		defer func() {
+			_ = conn.Close()
+			if onClose != nil {
+				onClose(nil)
+			}
+			select {
+			case h.sessionClosed <- struct{}{}:
+			default:
+			}
+		}()
+		for {
+			buffer := buf.NewPacket()
+			_, err := conn.ReadPacket(buffer)
+			if err != nil {
+				buffer.Release()
+				return
+			}
+			h.delivered <- string(buffer.Bytes())
+			buffer.Release()
+		}
+	}()
+}
+
+func TestForwardNATReclaimPreservesFlowInspector(t *testing.T) {
+	port := &reservationTestPort{
+		selectorTestPort: selectorTestPort{count: 1},
+		reserved:         make(map[netip.AddrPort]bool),
+	}
+	acceptSrc := netip.MustParseAddrPort("198.18.0.2:50001")
+	acceptDst := netip.MustParseAddrPort("203.0.113.10:443")
+	handler := &inspectorCrossTestHandler{
+		port:          port,
+		acceptSrc:     acceptSrc,
+		seenPayloads:  make(chan string, 8),
+		delivered:     make(chan string, 8),
+		sessionClosed: make(chan struct{}, 4),
+		rejectPayload: []byte("reject"),
+	}
+	device := NewMemoryTun(MemoryTunOptions{MTU: 1500})
+	t.Cleanup(func() { _ = device.Close() })
+	stack, err := NewGo(StackOptions{
+		Context:    context.Background(),
+		Tun:        device,
+		TunOptions: Options{MTU: 1500},
+		Handler:    handler,
+		Logger:     logger.NOP(),
+		UDPTimeout: time.Minute,
+	})
+	require.NoError(t, err)
+	require.NoError(t, stack.Start())
+	t.Cleanup(func() { _ = stack.Close() })
+
+	// Occupy the single selector port on a separate stage, then close the flow so
+	// a new forwarded flow on the Go engine's stage must trigger cross-stage reclaim.
+	oldStage := selectorTestStage(stack.dispatcher)
+	oldEntry := selectorTestInstall(t, oldStage, "10.0.0.1:49152")
+	require.NotNil(t, oldEntry)
+	require.Equal(t, ActionFlow, oldEntry.action)
+	oldEntry.flow.CloseFlow()
+
+	// Send the first packet of an ActionAccept + NewInspector UDP flow and wait
+	// until its accept cache entry and inspector are installed before triggering
+	// cross-stage NAT reclaim, proving the reclaim preserves existing accept entries.
+	sendUDP := func(payload []byte, id uint16) {
+		pkt := make([]byte, header.IPv4MinimumSize+header.UDPMinimumSize+len(payload))
+		goEncodeUDPPacket(pkt, 4, acceptSrc, acceptDst, payload, id)
+		_, writeErr := device.Write(pkt)
+		require.NoError(t, writeErr)
+	}
+	sendUDP([]byte("allow"), 1)
+
+	select {
+	case seen := <-handler.seenPayloads:
+		require.Equal(t, "allow", seen)
+	case <-time.After(2 * time.Second):
+		t.Fatal("inspector did not observe initial UDP payload")
+	}
+	select {
+	case got := <-handler.delivered:
+		require.Equal(t, "allow", got)
+	case <-time.After(2 * time.Second):
+		t.Fatal("initial UDP payload was not delivered")
+	}
+
+	acceptKey := flowKey{protocol: uint8(header.UDPProtocolNumber), source: acceptSrc, destination: acceptDst}
+	stage := stack.engines[0].dispatchStage
+	stage.access.Lock()
+	acceptEntryBefore := stage.table[acceptKey]
+	stage.access.Unlock()
+	require.NotNil(t, acceptEntryBefore, "ActionAccept entry must exist before NAT reclaim")
+	require.Equal(t, ActionAccept, acceptEntryBefore.action)
+
+	reclaimSrc := netip.MustParseAddrPort("10.0.0.2:49152")
+	reclaimDst := netip.MustParseAddrPort("198.51.100.1:443")
+	syn := make([]byte, header.IPv4MinimumSize+header.TCPMinimumSize)
+	ip := header.IPv4(syn)
+	ip.Encode(&header.IPv4Fields{
+		TotalLength: uint16(len(syn)),
+		Protocol:    uint8(header.TCPProtocolNumber),
+		TTL:         64,
+		SrcAddr:     reclaimSrc.Addr(),
+		DstAddr:     reclaimDst.Addr(),
+	})
+	tcp := header.TCP(ip.Payload())
+	tcp.Encode(&header.TCPFields{
+		SrcPort:    reclaimSrc.Port(),
+		DstPort:    reclaimDst.Port(),
+		SeqNum:     1,
+		DataOffset: header.TCPMinimumSize,
+		Flags:      header.TCPFlagSyn,
+		WindowSize: 65535,
+	})
+	ip.SetChecksum(^ip.CalculateChecksum())
+	pseudo := header.PseudoHeaderChecksum(header.TCPProtocolNumber, reclaimSrc.Addr().AsSlice(), reclaimDst.Addr().AsSlice(), uint16(len(tcp)))
+	tcp.SetChecksum(0)
+	tcp.SetChecksum(^checksum.Checksum(tcp, pseudo))
+	_, err = device.Write(syn)
+	require.NoError(t, err)
+
+	// Confirm the forwarded flow reclaimed the selector port cleanly once while
+	// leaving the exact ActionAccept cache entry intact.
+	reclaimKey := flowKey{protocol: uint8(header.TCPProtocolNumber), source: reclaimSrc, destination: reclaimDst}
+	require.Eventually(t, func() bool {
+		stage.access.Lock()
+		defer stage.access.Unlock()
+		reclaimed := stage.table[reclaimKey]
+		return reclaimed != nil && reclaimed.action == ActionFlow
+	}, 2*time.Second, 2*time.Millisecond)
+
+	stage.access.Lock()
+	acceptEntryAfter := stage.table[acceptKey]
+	stage.access.Unlock()
+	require.Same(t, acceptEntryBefore, acceptEntryAfter, "reclaimNAT must preserve the existing ActionAccept entry")
+	port.access.Lock()
+	releases := port.releases
+	port.access.Unlock()
+	require.Equal(t, 1, releases, "reclaimed selector must be released exactly once")
+	require.Equal(t, int32(1), handler.inspectorCreates.Load(), "inspector must be created once per accepted flow")
+
+	// Reject on the next packet and confirm the rejected payload is dropped and
+	// the UDP session closes immediately without recreating the inspector.
+	sendUDP([]byte("reject"), 2)
+	select {
+	case seen := <-handler.seenPayloads:
+		require.Equal(t, "reject", seen)
+	case <-time.After(2 * time.Second):
+		t.Fatal("inspector did not observe rejecting UDP payload")
+	}
+	select {
+	case <-handler.sessionClosed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("UDP session did not close after inspector rejection")
+	}
+	select {
+	case unexpected := <-handler.delivered:
+		t.Fatalf("unexpected delivery of rejected payload: %q", unexpected)
+	default:
+	}
+	require.Equal(t, int32(1), handler.inspectorCreates.Load(), "inspector must be created only once for the session")
 }
